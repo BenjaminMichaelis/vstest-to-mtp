@@ -204,14 +204,31 @@ internal sealed class ProjectAssessment
 
     /// <summary>
     /// Plans adding <paramref name="package"/>, a package of the framework's own family the project lacks, next to the framework package
-    /// <paramref name="sibling"/> (and under Central Package Management, with a <c>PackageVersion</c> beside the sibling's). Returns false,
-    /// planning nothing, when there is nowhere in the repository to put it: the sibling is not declared in the project file itself.
+    /// <paramref name="sibling"/> (and under Central Package Management, with a <c>PackageVersion</c> beside the project's other central versions). Returns false,
+    /// planning nothing, when there is nowhere in the repository to put it: the sibling is not declared in the project file itself, or central versions are used but none is in a repository file.
     /// </summary>
     public bool PlanAddition(string package, PackageReferenceState sibling, NuGetVersion version, string reason)
     {
         if (!sibling.Definition.IsFromProjectFile)
         {
             return false;
+        }
+
+        // Under Central Package Management a PackageReference may not carry a Version (NU1008), so the new reference needs a PackageVersion
+        // in the file that holds the project's central versions: the sibling's if it has one there, else any other package's.
+        SourceLocation? versionLocation = null;
+        if (AnyTrue(MsBuildPropertyNames.ManagePackageVersionsCentrally))
+        {
+            Provenance? central = Packages.Prepend(sibling)
+                .Where(p => p.VersionSource == PackageVersionSource.Central)
+                .Select(p => p.VersionDefinition)
+                .FirstOrDefault(d => d is { IsRepositoryFile: true });
+            if (central is null)
+            {
+                return false;
+            }
+
+            versionLocation = SourceLocation.OfFile(central.Location.File);
         }
 
         _changes.Add(new PackageChange(
@@ -222,9 +239,7 @@ internal sealed class ProjectAssessment
             version.ToNormalizedString(),
             reason,
             sibling.Definition.Location,
-            sibling.VersionSource == PackageVersionSource.Central && sibling.VersionDefinition is { IsRepositoryFile: true } central
-                ? SourceLocation.OfFile(central.Location.File)
-                : null));
+            versionLocation));
         return true;
     }
 

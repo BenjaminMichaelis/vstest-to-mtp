@@ -251,6 +251,60 @@ public class PreflightScenarioTests
         await Assert.That(change.VersionLocation).IsEqualTo(SourceLocation.OfFile("Directory.Packages.props"));
     }
 
+    // Under Central Package Management a PackageReference may not carry a Version (NU1008), whatever the sibling's own version source is:
+    // the added adapter needs a PackageVersion in the file that holds the project's other central versions.
+    [Test]
+    public async Task UnderCentralPackageManagement_AnAddedAdapterNextToAVersionOverride_NeedsACentralVersionToo()
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Packages.props", """
+                <Project>
+                  <PropertyGroup>
+                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageVersion Include="Microsoft.Testing.Extensions.TrxReport" Version="2.5.1" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .WriteProject(App, TestProject + """
+                  <ItemGroup>
+                    <PackageReference Include="MSTest.TestFramework" VersionOverride="4.0.2" />
+                    <PackageReference Include="Microsoft.Testing.Extensions.TrxReport" />
+                  </ItemGroup>
+                """);
+
+        PackageChange change = Assess(workspace).PackageChanges.Single();
+
+        await Assert.That((change.Kind, change.Package)).IsEqualTo((PackageChangeKind.Add, "MSTest.TestAdapter"));
+        await Assert.That(change.VersionLocation).IsEqualTo(SourceLocation.OfFile("Directory.Packages.props"));
+    }
+
+    // With nowhere known to put the central version, the addition is not planned (an inline version would fail restore with NU1008).
+    [Test]
+    public async Task UnderCentralPackageManagement_AnAddedAdapterWithNoCentralVersionToPutBesideIt_IsBlockedInstead()
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Packages.props", """
+                <Project>
+                  <PropertyGroup>
+                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+                  </PropertyGroup>
+                </Project>
+                """)
+            .WriteProject(App, TestProject + """
+                  <ItemGroup>
+                    <PackageReference Include="MSTest.TestFramework" VersionOverride="4.0.2" />
+                  </ItemGroup>
+                """);
+
+        ProjectPreflight project = Assess(workspace);
+
+        await Assert.That(project.Readiness).IsEqualTo(MigrationReadiness.Blocked);
+        await Assert.That(project.PackageChanges).IsEmpty();
+        await Assert.That(Codes(project)).Contains(PreflightCode.MissingRunnerPackage);
+    }
+
     [Test]
     [Arguments("NUnit:2.6.4")]
     [Arguments("NUnit:4.3.2,NUnit.Console:3.18.3")]
