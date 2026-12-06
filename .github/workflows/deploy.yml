@@ -105,17 +105,17 @@ jobs:
       # RID-specific packages MUST be published before the top-level pointer package.
       # If the pointer package is published first, installs will fail until all sub-packages exist.
       # See: https://learn.microsoft.com/en-us/dotnet/core/tools/rid-specific-tools#publish-your-tool
-      - name: Push RID-specific NuGet packages
+      # Every package must exist before anything is pushed, and a failed push stops the job, so the pointer is never published
+      # without all of the packages it points at.
+      - name: Push NuGet packages
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
           $version = "${{ github.ref }}".substring(11)
-          foreach ($rid in @("win-x64", "win-arm64", "linux-x64", "linux-arm64", "osx-arm64", "any")) {
-            $pkg = "vstest-to-mtp.$rid.$version.nupkg"
-            if (Test-Path $pkg) {
-              dotnet nuget push $pkg --source https://api.nuget.org/v3/index.json --api-key ${{ secrets.NUGET_API_KEY }} --skip-duplicate
-            }
+          $packages = @("win-x64", "win-arm64", "linux-x64", "linux-arm64", "osx-arm64", "any" | ForEach-Object { "vstest-to-mtp.$_.$version.nupkg" }) + "vstest-to-mtp.$version.nupkg"
+          $missing = @($packages | Where-Object { -not (Test-Path $_) })
+          if ($missing) { throw "Missing packages: $($missing -join ', ')" }
+          foreach ($pkg in $packages) {
+            dotnet nuget push $pkg --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY --skip-duplicate
+            if ($LASTEXITCODE -ne 0) { throw "Pushing $pkg failed with exit code $LASTEXITCODE." }
           }
-
-      - name: Push top-level pointer package
-        run: |
-          $version = "${{ github.ref }}".substring(11)
-          dotnet nuget push "vstest-to-mtp.$version.nupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ secrets.NUGET_API_KEY }} --skip-duplicate

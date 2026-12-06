@@ -69,8 +69,7 @@ jobs:
       # Formatting is OS independent, and .editorconfig requires LF, which a Windows checkout (CRLF) would not satisfy.
       - name: Enforce formatting
         if: runner.os == 'Linux'
-        run: |
-          .\.github\scripts\Invoke-DotNetFormatStrict.ps1 -DiscoverFromCurrentDirectory
+        run: dotnet format VsTestToMtp.slnx --verify-no-changes --no-restore --severity info
 
       - name: Build
         run: dotnet build -p:ContinuousIntegrationBuild=True --no-restore --configuration Release
