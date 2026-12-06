@@ -13,21 +13,8 @@ namespace VsTestToMtp.Inventory;
 /// </summary>
 internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<string> selectedProjects) : IDisposable
 {
-    internal static readonly string[] RelevantProperties =
-    [
-        "CentralPackageVersionOverrideEnabled",
-        "EnableMSTestRunner",
-        "EnableNUnitRunner",
-        "EnableTUnitRunner",
-        "IsPackable",
-        "IsTestProject",
-        "ManagePackageVersionsCentrally",
-        "OutputType",
-        "TargetFramework",
-        "TargetFrameworks",
-        "TestingPlatformDotnetTestSupport",
-        "UseMicrosoftTestingPlatformRunner",
-    ];
+    // The properties captured for every target framework; MsBuildPropertyNames says who reads them.
+    internal static IReadOnlyList<string> RelevantProperties => MsBuildPropertyNames.Captured;
 
     private readonly ProjectBlockerDetector _blockerDetector = new(formatter);
 
@@ -60,12 +47,22 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
         string displayPath = formatter.Format(projectPath);
         List<InventoryBlocker> blockers = [];
 
-        // Projects are evaluated one at a time (InventoryBuilder holds a lock), so everything the shared logger records from here on
-        // belongs to this project, including imports skipped by a load that then failed.
+        // Projects are evaluated one at a time in this process, so everything the shared logger records from here on belongs to this
+        // project, including imports skipped by a load that then failed.
         int firstSkipped = _logger.Skipped.Count;
         try
         {
             return Evaluate(projectPath, displayPath, blockers, () => _logger.Skipped[firstSkipped..]);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Anything MSBuild throws other than InvalidProjectFileException (an SDK resolver, a malformed item) fails this project
+            // only, instead of the whole host and with it every project of the selection.
+            blockers.Add(InventoryBlocker.Error(BlockerCode.EvaluationFailed,
+                $"MSBuild could not evaluate '{displayPath}': {ex.GetType().Name}: {ex.Message}",
+                "Fix the reported problem, then rerun.",
+                displayPath, formatter.Location(projectPath)));
+            return new EvaluatedProject(Path: displayPath, TargetFrameworks: [], Imports: [], Sdks: [], Blockers: BlockerOrdering.Normalize(blockers));
         }
         finally
         {
@@ -85,7 +82,7 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
         Project? outer = Load(collection, projectPath, null, displayPath, blockers);
         if (outer is null)
         {
-            return new EvaluatedProject(Path: displayPath, TargetFrameworks: [], Imports: [], Blockers: BlockerOrdering.Normalize(blockers));
+            return new EvaluatedProject(Path: displayPath, TargetFrameworks: [], Imports: [], Sdks: [], Blockers: BlockerOrdering.Normalize(blockers));
         }
 
         // Every evaluation gets its own resolver: an import conditioned on $(TargetFramework) only exists in the inner build.
@@ -141,6 +138,7 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             Path: displayPath,
             TargetFrameworks: frameworks,
             Imports: CaptureImports(evaluated),
+            Sdks: CaptureSdks(evaluated),
             Blockers: BlockerOrdering.Normalize(blockers));
     }
 
@@ -156,7 +154,7 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
         {
             // A versioned Sdk="Name/1.2.3" (for example MSTest.Sdk) is resolved by MSBuild's NuGet SDK resolver, which downloads a missing
             // package into the NuGet global packages folder. A NuGet.config in the repository can put that folder inside the repository,
-            // so InventoryBuilder evaluates inside a NuGetPackagesScope that redirects it. Like Roslyn, slngen and `dotnet new`, we leave
+            // so the host evaluates inside a NuGetPackagesScope that redirects it. Like Roslyn, slngen and `dotnet new`, we leave
             // the resolver on; MSBUILDDISABLENUGETSDKRESOLVER=1 is its only off switch.
             // https://github.com/NuGet/NuGet.Client/blob/b337f5b80d3363a61f773f2e1c3757526a474610/src/NuGet.Core/Microsoft.Build.NuGetSdkResolver/NuGetSdkResolver.cs#L56-L60
             return Project.FromFile(projectPath, new ProjectOptions
@@ -230,7 +228,8 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             TargetFramework: targetFramework,
             Properties: properties,
             Packages: packages,
-            ProjectReferences: CaptureProjectReferences(project, resolver));
+            ProjectReferences: CaptureProjectReferences(project, resolver),
+            CentralPackageVersions: versions.CentralTestPackageVersions());
     }
 
     private List<ProjectReferenceState> CaptureProjectReferences(Project project, ProvenanceResolver resolver)
@@ -314,7 +313,10 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             IsGlobal: isGlobal,
             Definition: definition,
             Modifiers: modifiers,
-            VersionDefinition: resolved.Definition);
+            VersionDefinition: resolved.Definition)
+        {
+            VersionExpression = resolved.Expression,
+        };
     }
 
     private List<ImportRecord> CaptureImports(IEnumerable<(Project Project, ProvenanceResolver Resolver)> evaluated)
@@ -350,6 +352,64 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             .OrderBy(i => i.File, StringComparer.Ordinal)
             .ThenBy(i => i.ImportedBy.File, StringComparer.Ordinal)
             .ThenBy(i => i.ImportedBy.Line)];
+    }
+
+    /// <summary>
+    /// The SDKs repository files reference, with the version MSBuild resolved. An SDK's own nested SDK imports (MSTest.Sdk importing
+    /// Microsoft.NET.Sdk) are not the repository's to change, so they are left out. Each SDK contributes a top and a bottom import;
+    /// both point at the same reference, so it is reported once.
+    /// </summary>
+    private static List<SdkReferenceState> CaptureSdks(IEnumerable<(Project Project, ProvenanceResolver Resolver)> evaluated)
+    {
+        List<SdkReferenceState> sdks = [];
+        foreach ((Project project, ProvenanceResolver resolver) in evaluated)
+        {
+            foreach (ResolvedImport import in project.Imports)
+            {
+                if (import.ImportingElement is not { Sdk.Length: > 0 } element || !resolver.IsRepositoryFile(element.ContainingProject.FullPath))
+                {
+                    continue;
+                }
+
+                // An implicit import (Sdk="Name/1.2.3" or <Sdk Name="..." Version="..." />) carries the whole reference in its Sdk attribute
+                // and has no position of its own, so the position is the attribute or element it was made from.
+                string[] reference = element.Sdk.Split('/', 2, StringSplitOptions.TrimEntries);
+                string? declared = element.Version is { Length: > 0 } version ? version
+                    : reference is [_, { Length: > 0 } inline] ? inline
+                    : null;
+                if (declared?.StartsWith("min=", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    declared = declared["min=".Length..];
+                }
+
+                SdkReferenceState sdk = new(
+                    reference[0],
+                    DeclaredVersion: declared,
+                    ResolvedVersion: import.SdkResult is { Success: true, Version.Length: > 0 } result ? result.Version : null,
+                    element.Location.Line > 0 ? resolver.LocationOf(element) : SdkReferenceLocation(element.ContainingProject, reference[0], resolver));
+                if (!sdks.Contains(sdk))
+                {
+                    sdks.Add(sdk);
+                }
+            }
+        }
+
+        return [.. sdks
+            .OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(s => s.Location.File, StringComparer.Ordinal)
+            .ThenBy(s => s.Location.Line)];
+    }
+
+    private static SourceLocation SdkReferenceLocation(ProjectRootElement root, string name, ProvenanceResolver resolver)
+    {
+        if (root.Children.OfType<ProjectSdkElement>().FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) is { } sdkElement)
+        {
+            return resolver.LocationOf(sdkElement);
+        }
+
+        // The <Project Sdk="..."> attribute; MSBuild reports no position for it when the project has none (then the file itself).
+        ElementLocation attribute = root.SdkLocation;
+        return resolver.LocationOf(root.FullPath, attribute.Line, attribute.Column);
     }
 
     private static string[] SplitFrameworks(string value) =>

@@ -195,12 +195,9 @@ internal static class MsBuildHostLauncher
             }
         }
 
-        if (allowPreReleaseOverRelease && newestRelease is not null && newestPreRelease is not null)
-        {
-            return newestPreRelease > newestRelease ? newestPreRelease : newestRelease;
-        }
-
-        return newestRelease ?? newestPreRelease;
+        return allowPreReleaseOverRelease && newestRelease is not null && newestPreRelease is not null
+            ? (newestPreRelease > newestRelease ? newestPreRelease : newestRelease)
+            : newestRelease ?? newestPreRelease;
     }
 
     // Written next to the bundled host when the package is built (the runtime pack version the self-contained publish used).
@@ -247,6 +244,13 @@ internal static class MsBuildHostLauncher
         }
     }
 
+    private const string HostTimeoutVariable = "VSTEST_TO_MTP_HOST_TIMEOUT_SECONDS";
+
+    private static TimeSpan HostTimeout() =>
+        int.TryParse(Environment.GetEnvironmentVariable(HostTimeoutVariable), out int seconds) && seconds > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : TimeSpan.FromMinutes(30);
+
     private static bool IsRuntimeUnavailable(int exitCode) => exitCode is NotStarted or FrameworkMissingWindows or FrameworkMissingUnix;
 
     private static string DotNetHostPath()
@@ -271,6 +275,8 @@ internal static class MsBuildHostLauncher
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            // The host reads its request as UTF-8; without this, Windows would write it in the console's code page.
+            StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = new UTF8Encoding(false),
             StandardErrorEncoding = new UTF8Encoding(false),
         };
@@ -312,7 +318,13 @@ internal static class MsBuildHostLauncher
                     // The host exited before reading its request (hostfxr does when no runtime fits); its exit code says why.
                 }
 
-                process.WaitForExit();
+                TimeSpan timeout = HostTimeout();
+                if (!process.WaitForExit(timeout))
+                {
+                    // A stalled SDK resolver (a dead feed, a credential provider waiting for input) would otherwise hang the CLI forever.
+                    TerminateProcessTree(process);
+                    return (null, ProtocolFailure, $"The MSBuild host did not finish within {timeout.TotalMinutes:0.#} minutes and was stopped. Set {HostTimeoutVariable} to a number of seconds to allow longer.");
+                }
 
                 if (process.ExitCode != 0)
                 {
@@ -332,7 +344,14 @@ internal static class MsBuildHostLauncher
             }
             finally
             {
-                File.Delete(responseFile);
+                // Best effort: a scanner briefly holding the file must not turn a successful run into a crash.
+                try
+                {
+                    File.Delete(responseFile);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
             }
         }
     }
@@ -354,6 +373,7 @@ internal static class MsBuildHostLauncher
                     Runners: [],
                     TargetFrameworks: [],
                     Imports: [],
+                    Sdks: [],
                     Blockers: [blocker])),
             ]);
     }

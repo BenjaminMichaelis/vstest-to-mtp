@@ -8,4 +8,7 @@ internal readonly record struct ResolvedVersion(string? Version, PackageVersionS
 {
     /// <summary>No version is effective.</summary>
     public static ResolvedVersion None { get; } = new(null, PackageVersionSource.None, null);
+
+    /// <summary>The version as written, when it is an MSBuild expression that does not come down to one literal in a project file.</summary>
+    public string? Expression { get; init; }
 }

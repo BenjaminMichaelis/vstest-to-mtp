@@ -14,5 +14,11 @@ public sealed record TargetFrameworkState(
     IReadOnlyList<PackageReferenceState> Packages,
     IReadOnlyList<ProjectReferenceState> ProjectReferences)
 {
+    /// <summary>
+    /// The central <c>PackageVersion</c>s of known test packages under Central Package Management, ordered by name; empty without it. They
+    /// include packages the project does not reference, so a package the migration adds can use the version the repository already declares.
+    /// </summary>
+    public IReadOnlyList<CentralPackageVersion> CentralPackageVersions { get; init; } = [];
+
     public PropertyState? GetProperty(string name) => PropertyState.Find(Properties, name);
 }

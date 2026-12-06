@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 using Microsoft.Build.Evaluation;
 
 namespace VsTestToMtp.Inventory;
@@ -6,8 +8,9 @@ namespace VsTestToMtp.Inventory;
 /// Applies NuGet's rules for which version a package reference effectively gets (inline Version, VersionOverride or a central
 /// PackageVersion) in one evaluated project, and reports declarations NuGet would reject or ignore.
 /// </summary>
-internal sealed class PackageVersionResolver
+internal sealed partial class PackageVersionResolver
 {
+    private readonly Project _project;
     private readonly Dictionary<string, ProjectItem> _central = new(StringComparer.OrdinalIgnoreCase);
     private readonly bool _centralManagement;
     private readonly bool _overrideAllowed;
@@ -17,6 +20,7 @@ internal sealed class PackageVersionResolver
 
     public PackageVersionResolver(Project project, ProvenanceResolver resolver, string displayPath, List<InventoryBlocker> blockers)
     {
+        _project = project;
         _resolver = resolver;
         _displayPath = displayPath;
         _blockers = blockers;
@@ -98,7 +102,7 @@ internal sealed class PackageVersionResolver
 
         if (inline.Length > 0)
         {
-            return new ResolvedVersion(inline, PackageVersionSource.Inline, MetadataProvenance(item, "Version", definition));
+            return Declared(inline, PackageVersionSource.Inline, item, "Version", definition);
         }
 
         if (versionOverride.Length > 0 && _centralManagement && !_overrideAllowed)
@@ -109,12 +113,12 @@ internal sealed class PackageVersionResolver
 
         if (versionOverride.Length > 0 && _overrideAllowed)
         {
-            return new ResolvedVersion(versionOverride, PackageVersionSource.VersionOverride, MetadataProvenance(item, "VersionOverride", definition));
+            return Declared(versionOverride, PackageVersionSource.VersionOverride, item, "VersionOverride", definition);
         }
 
         if (_central.TryGetValue(name, out ProjectItem? centralItem) && centralItem.GetMetadataValue("Version") is { Length: > 0 } centralVersion)
         {
-            return new ResolvedVersion(centralVersion, PackageVersionSource.Central, MetadataProvenance(centralItem, "Version", _resolver.Provenance(centralItem.Xml)));
+            return Declared(centralVersion, PackageVersionSource.Central, centralItem, "Version", _resolver.Provenance(centralItem.Xml));
         }
 
         if (userOwned)
@@ -128,7 +132,57 @@ internal sealed class PackageVersionResolver
         return ResolvedVersion.None;
     }
 
+    /// <summary>The unambiguous central versions of known test packages, ordered by name.</summary>
+    public List<CentralPackageVersion> CentralTestPackageVersions() =>
+        [.. _central.Values
+            .Where(item => TestPackageCatalog.TryGet(item.EvaluatedInclude, out _) && item.GetMetadataValue("Version").Length > 0)
+            .Select(item =>
+            {
+                (Provenance definition, string? expression) = VersionDeclaration(item, "Version", _resolver.Provenance(item.Xml));
+                return new CentralPackageVersion(item.EvaluatedInclude, item.GetMetadataValue("Version"), definition) { VersionExpression = expression };
+            })
+            .OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase)];
+
     private void Add(InventoryBlocker blocker) => _blockers.Add(blocker);
+
+    private ResolvedVersion Declared(string version, PackageVersionSource source, ProjectItem item, string metadataName, Provenance fallback)
+    {
+        (Provenance definition, string? expression) = VersionDeclaration(item, metadataName, fallback);
+        return new ResolvedVersion(version, source, definition) { Expression = expression };
+    }
+
+    /// <summary>
+    /// Where a version's literal value is written. A version written as <c>$(Name)</c> is followed to the property element that gives
+    /// it its value, since that is what an upgrade edits. When it does not come down to one literal in a project file (an expression, or a
+    /// property set from the environment or the command line) the declaring element is returned with the version as written, which
+    /// cannot be edited as a version.
+    /// </summary>
+    private (Provenance Definition, string? Expression) VersionDeclaration(ProjectItem item, string metadataName, Provenance fallback)
+    {
+        ProjectMetadata? metadata = item.GetMetadata(metadataName);
+        Provenance definition = MetadataProvenance(item, metadataName, fallback);
+        string written = metadata?.UnevaluatedValue.Trim() ?? string.Empty;
+        string value = written;
+
+        // Bounded: a property that refers to itself (or a cycle) evaluates without recursing forever, and so does this.
+        for (int depth = 0; depth < 16 && SinglePropertyReference().Match(value) is { Success: true } match; depth++)
+        {
+            if (_project.GetProperty(match.Groups["n"].Value) is not { Xml: { } xml } property)
+            {
+                return (definition, written);
+            }
+
+            definition = _resolver.Provenance(xml);
+            value = property.UnevaluatedValue.Trim();
+        }
+
+        return value.Contains("$(", StringComparison.Ordinal) || value.Contains("@(", StringComparison.Ordinal) || value.Contains("%(", StringComparison.Ordinal)
+            ? (definition, written)
+            : (definition, null);
+    }
+
+    [GeneratedRegex(@"^\$\(\s*(?<n>[A-Za-z_][A-Za-z0-9_\-]*)\s*\)$")]
+    private static partial Regex SinglePropertyReference();
 
     /// <summary>
     /// Where the winning value of an item's metadata was declared: the Include, a later Update, or an item definition.
