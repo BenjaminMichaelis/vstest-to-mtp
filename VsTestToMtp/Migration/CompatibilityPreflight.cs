@@ -35,6 +35,7 @@ public static class CompatibilityPreflight
 
         AddSdkDiagnostics(inventory, rules, selection);
         AddRunnerDiagnostics(projects, inventory, rules, selection);
+        AddSharedVersionDiagnostics(projects, selection);
 
         return new PreflightResult(
             rules.Id,
@@ -123,6 +124,43 @@ public static class CompatibilityPreflight
         {
             RelatedLocations = [.. vstest.Concat(undetermined).Select(SourceLocation.OfFile)],
         });
+    }
+
+    // A version written once for many projects (a central PackageVersion, a property in Directory.Build.props) changes for all of them.
+    // That is fine for projects that plan the same change; any other project (blocked, not a test application, or planning something
+    // else) is changed too, which the plan has to say.
+    private static void AddSharedVersionDiagnostics(
+        List<(ProjectInventory Inventory, ProjectPreflight Preflight)> projects,
+        List<PreflightDiagnostic> diagnostics)
+    {
+        foreach ((ProjectInventory inventory, ProjectPreflight preflight) in projects)
+        {
+            foreach (PackageChange change in preflight.PackageChanges)
+            {
+                if (change is not { VersionLocation: { } at } || change.FromVersion == change.ToVersion)
+                {
+                    continue;
+                }
+
+                string[] others = [.. projects
+                    .Where(o => o.Inventory.Path != inventory.Path
+                        && o.Inventory.TargetFrameworks.SelectMany(tf => tf.Packages).Any(p => p.VersionDefinition?.Location == at)
+                        && !o.Preflight.PackageChanges.Any(c => c.VersionLocation == at
+                            && string.Equals(c.ToPackage, change.ToPackage, StringComparison.OrdinalIgnoreCase) && c.ToVersion == change.ToVersion))
+                    .Select(o => o.Inventory.Path)];
+                if (others.Length > 0)
+                {
+                    diagnostics.Add(PreflightDiagnostic.Warning(PreflightCode.SharedVersionChanged,
+                        $"Changing {change.Package} {change.FromVersion} to {change.ToPackage} {change.ToVersion} for '{inventory.Path}' edits {at}, which these projects also read, so they change too: {string.Join(", ", others)}.",
+                        "Review those projects before applying the change, or give them their own version (VersionOverride, or a Version on the reference).",
+                        inventory.Path,
+                        at) with
+                    {
+                        RelatedLocations = [.. others.Select(SourceLocation.OfFile)],
+                    });
+                }
+            }
+        }
     }
 
     private static SourceLocation? GlobalJsonLocation(InventoryResult inventory) =>

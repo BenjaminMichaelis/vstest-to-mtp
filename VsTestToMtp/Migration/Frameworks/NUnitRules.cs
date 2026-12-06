@@ -39,9 +39,15 @@ internal static class NUnitRules
         PackageReferenceState? nunit = project.PackagesNamed("NUnit").FirstOrDefault();
         PackageRule adapter = project.Rules.FindPackage("NUnit3TestAdapter")!;
 
-        // NUnit 2 is reported on its own: the adapter only runs NUnit 3 and later, and getting there is a framework migration.
+        // NUnit 2 (and a version that cannot be resolved) is reported by the family rules: the adapter only runs NUnit 3 and later, and
+        // getting there is a framework migration.
+        if (nunit is not null && (!PackageVersions.TryResolveMinimum(nunit.Version, out NuGetVersion? nunitVersion)
+            || nunitVersion < project.Rules.FindPackage("NUnit")!.MinimumVersion))
+        {
+            return;
+        }
+
         if (nunit is null || project.PackagesNamed("NUnit.Console", "NUnit.ConsoleRunner").Any()
-            || !project.TryResolve(nunit, out NuGetVersion? nunitVersion) || nunitVersion < project.Rules.FindPackage("NUnit")!.MinimumVersion
             || !project.PlanAddition(adapter.Package, nunit, adapter.UpgradeTo!,
                 $"NUnit tests run on Microsoft.Testing.Platform through {adapter.Package}, which the project does not reference. {adapter.Evidence}"))
         {

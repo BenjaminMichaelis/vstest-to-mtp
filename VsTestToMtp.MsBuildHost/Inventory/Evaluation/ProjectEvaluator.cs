@@ -313,7 +313,10 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             IsGlobal: isGlobal,
             Definition: definition,
             Modifiers: modifiers,
-            VersionDefinition: resolved.Definition);
+            VersionDefinition: resolved.Definition)
+        {
+            VersionExpression = resolved.Expression,
+        };
     }
 
     private List<ImportRecord> CaptureImports(IEnumerable<(Project Project, ProvenanceResolver Resolver)> evaluated)

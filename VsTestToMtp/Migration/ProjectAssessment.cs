@@ -30,7 +30,7 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
     /// <summary>The project's package references across its target frameworks, once each.</summary>
     public IReadOnlyList<PackageReferenceState> Packages { get; } = [.. project.TargetFrameworks
         .SelectMany(tf => tf.Packages)
-        .DistinctBy(p => (p.Name.ToUpperInvariant(), p.Version, p.Definition.Location))];
+        .DistinctBy(p => (p.Name.ToUpperInvariant(), p.Version, p.Definition.Location, p.VersionDefinition?.Location))];
 
     public SourceLocation ProjectLocation => SourceLocation.OfFile(Project.Path);
 
@@ -105,67 +105,81 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
     /// <summary>
     /// Applies the matrix rows of <paramref name="framework"/> to the project's packages; returns whether any of them is not on MTP v2.
     /// </summary>
-    public bool ApplyFamilyRules(TestFramework framework, bool sdkUpgradePlanned)
+    public bool ApplyFamilyRules(TestFramework framework, bool sdkUpgradePlanned) =>
+        ApplyRules(rule => rule.Kind == PackageRuleKind.Framework && rule.Framework == framework, sdkUpgradePlanned);
+
+    /// <summary>
+    /// Plans the upgrades the matching matrix rows call for; returns whether any matching package is not (or not known to be) on MTP v2.
+    /// A <see cref="PackageRule.VersionFamily"/> with a package below its threshold moves to one version: the upgrade target, or the
+    /// family's highest version when a package is already past it. Its packages below that version move too, even those already on
+    /// MTP v2, because the family's packages require each other at their own version and restore rejects the downgrade.
+    /// </summary>
+    private bool ApplyRules(Func<PackageRule, bool> applies, bool sdkUpgradePlanned)
     {
         bool anyBelow = false;
-        foreach (PackageReferenceState package in Packages)
+        (PackageReferenceState Package, PackageRule Rule, NuGetVersion? Version)[] matched = [.. Packages
+            .Select(package => (Package: package, Rule: Rules.FindPackage(package.Name)))
+            .Where(m => m.Rule is not null && applies(m.Rule))
+            .Select(m => (m.Package, m.Rule!, TryResolve(m.Package, out NuGetVersion? version) ? version : null))];
+        foreach (IGrouping<string, (PackageReferenceState Package, PackageRule Rule, NuGetVersion? Version)> family in matched.GroupBy(m => m.Rule.VersionFamily ?? m.Rule.Package, StringComparer.OrdinalIgnoreCase))
         {
-            if (Rules.FindPackage(package.Name) is { Kind: PackageRuleKind.Framework } rule && rule.Framework == framework)
+            bool familyBelow = family.Any(m => m.Version is null || m.Version < m.Rule.MinimumVersion);
+            anyBelow |= familyBelow;
+            if (!familyBelow)
             {
-                anyBelow |= ApplyRule(package, rule, sdkUpgradePlanned);
+                continue;
+            }
+
+            NuGetVersion? target = family.First().Rule.UpgradeTo is { } upgradeTo
+                ? family.Select(m => m.Version).OfType<NuGetVersion>().Append(upgradeTo).Max()
+                : null;
+            foreach ((PackageReferenceState package, PackageRule rule, NuGetVersion? version) in family)
+            {
+                if (version is not null && (version < rule.MinimumVersion || (target is not null && version < target)))
+                {
+                    ApplyRule(package, rule, version, target, sdkUpgradePlanned);
+                }
             }
         }
 
         return anyBelow;
     }
 
-    /// <summary>
-    /// Plans the upgrade of <paramref name="package"/> when it is below the rule's threshold, or explains why it cannot be planned;
-    /// returns whether the package is not (or not known to be) on MTP v2.
-    /// </summary>
-    public bool ApplyRule(PackageReferenceState package, PackageRule rule, bool sdkUpgradePlanned)
+    // Plans moving package (at version, below target or below the rule's threshold) to target, or explains why it cannot be planned.
+    private void ApplyRule(PackageReferenceState package, PackageRule rule, NuGetVersion version, NuGetVersion? target, bool sdkUpgradePlanned)
     {
-        if (!TryResolve(package, out NuGetVersion? version))
-        {
-            return true;
-        }
-
-        if (version >= rule.MinimumVersion)
-        {
-            return false;
-        }
-
-        if (rule.UpgradeTo is null)
+        if (target is null)
         {
             Error(PreflightCode.UnsupportedTestFramework,
                 $"{package.Name} {package.Version} in '{Project.Path}' does not run on Microsoft.Testing.Platform v2, and getting it there means migrating the test framework. {rule.Evidence}",
                 $"Upgrade {package.Name} to {rule.MinimumVersion} or later yourself (a framework migration this tool does not do), then rerun.",
                 package.Definition.Location);
-            return true;
+            return;
         }
 
         if (!package.Definition.IsRepositoryFile)
         {
             // MSTest.Sdk declares the package with a version from one of its properties. When the repository sets that property, the
             // property is what has to change; otherwise an SDK upgrade brings the package along.
-            if (rule.MSTestSdkVersionProperty is { } name && Property(name) is { Definition: { } at } pinned && IsEditable(at))
+            // Reported even when that file cannot be edited: an SDK upgrade would not move the package either way.
+            if (rule.MSTestSdkVersionProperty is { } name && Property(name) is { Definition: { IsRepositoryFile: true } at } pinned)
             {
                 Error(PreflightCode.SdkPackageVersionPinned,
-                    $"{package.Name} {package.Version} in '{Project.Path}' is declared by MSTest.Sdk with the version from {name}, which the repository sets to '{pinned.Value}' at {pinned.Definition!.Location}; it must be at least {rule.MinimumVersion} to run on Microsoft.Testing.Platform v2. {rule.Evidence}",
-                    $"Raise {name} to {rule.UpgradeTo} or later (or remove it to use MSTest.Sdk's own version), then rerun.",
-                    pinned.Definition.Location);
-                return true;
+                    $"{package.Name} {package.Version} in '{Project.Path}' is declared by MSTest.Sdk with the version from {name}, which the repository sets to '{pinned.Value}' at {at.Location}; it must be at least {target} to run on Microsoft.Testing.Platform v2 with the rest of its packages. {rule.Evidence}",
+                    $"Raise {name} to {target} or later (or remove it to use MSTest.Sdk's own version), then rerun.",
+                    at.Location);
+                return;
             }
 
             if (sdkUpgradePlanned)
             {
-                return true;
+                return;
             }
         }
 
-        Plan(package, PackageChangeKind.Upgrade, package.Name, rule.UpgradeTo,
-            $"{package.Name} {package.Version} does not run on Microsoft.Testing.Platform v2. {rule.Evidence}");
-        return true;
+        Plan(package, PackageChangeKind.Upgrade, package.Name, target, version < rule.MinimumVersion
+            ? $"{package.Name} {package.Version} does not run on Microsoft.Testing.Platform v2. {rule.Evidence}"
+            : $"{package.Name} {package.Version} is released with packages that move to {target}, and they require each other at the same version. {rule.Evidence}");
     }
 
     /// <summary>Plans a change of <paramref name="package"/>, or explains why it cannot be edited.</summary>
@@ -180,6 +194,15 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
                     ? $"Declare the version of {package.Name} in the repository (a PackageVersion or Version), or upgrade whatever provides it, then rerun."
                     : $"Upgrade the SDK or package that adds {package.Name}, or reference {package.Name} with a version in the repository, then rerun.",
                 declared.Location);
+            return;
+        }
+
+        if (package.VersionExpression is { } expression)
+        {
+            Error(PreflightCode.ComputedVersion,
+                $"{package.Name} {package.Version} in '{Project.Path}' needs to become {toPackage} {toVersion}, but its version is computed by '{expression}', which has no single value to edit. {reason}",
+                $"Set the version of {package.Name} to {toVersion} yourself (or write it as a literal, or as one property set in the repository), then rerun.",
+                (package.VersionDefinition ?? package.Definition).Location);
             return;
         }
 
@@ -212,6 +235,7 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
         // in the file that holds the project's central versions: the sibling's if it has one there, else any other package's.
         SourceLocation? versionLocation = null;
         string? fromVersion = null;
+        string toVersion = version.ToNormalizedString();
         if (Project.TargetFrameworks.SelectMany(tf => tf.CentralPackageVersions)
             .FirstOrDefault(v => string.Equals(v.Name, package, StringComparison.OrdinalIgnoreCase)) is { } existing)
         {
@@ -221,11 +245,12 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
                 return false;
             }
 
+            // Kept as written (a range stays a range): ToVersion equal to FromVersion means the PackageVersion is not edited.
             if (existingVersion >= Rules.FindPackage(package)!.MinimumVersion)
             {
-                version = existingVersion;
+                toVersion = existing.Version;
             }
-            else if (!IsEditable(existing.Definition))
+            else if (!IsEditable(existing.Definition) || existing.VersionExpression is not null)
             {
                 return false;
             }
@@ -252,7 +277,7 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
             package,
             fromVersion,
             package,
-            version.ToNormalizedString(),
+            toVersion,
             reason,
             sibling.Definition.Location,
             versionLocation));
@@ -263,7 +288,9 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
     // user-extension file still shapes the evaluation, but it is not the repository's to change. The inventory writes such paths
     // as absolute paths, and paths under the root as relative ones.
     private static bool IsEditable(Provenance? declaration) =>
-        declaration is { IsRepositoryFile: true } && !Path.IsPathRooted(declaration.Location.File);
+        declaration is { IsRepositoryFile: true } && IsUnderRoot(declaration.Location);
+
+    public static bool IsUnderRoot(SourceLocation location) => !Path.IsPathRooted(location.File);
 
     /// <summary>Adds a change the framework rules worked out themselves (an SDK reference rather than a package reference).</summary>
     public void Plan(PackageChange change) => _changes.Add(change);
@@ -389,13 +416,10 @@ internal sealed class ProjectAssessment(ProjectInventory project, InventoryResul
 
     private void AssessExtensions(bool sdkUpgradePlanned)
     {
+        ApplyRules(rule => rule.Kind == PackageRuleKind.Extension, sdkUpgradePlanned);
         foreach (PackageReferenceState package in Packages)
         {
-            if (Rules.FindPackage(package.Name) is { Kind: PackageRuleKind.Extension } rule)
-            {
-                ApplyRule(package, rule, sdkUpgradePlanned);
-            }
-            else if (Rules.FindVsTestOnlyPackage(package.Name) is { } vstestOnly)
+            if (Rules.FindVsTestOnlyPackage(package.Name) is { } vstestOnly)
             {
                 _diagnostics.Add(PreflightDiagnostic.Warning(PreflightCode.VsTestOnlyPackage,
                     $"{package.Name} {package.Version} in '{Project.Path}' only works with VSTest and does nothing under Microsoft.Testing.Platform. {vstestOnly.Evidence}",

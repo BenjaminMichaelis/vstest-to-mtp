@@ -56,4 +56,10 @@ public enum PreflightCode
 
     /// <summary>A VSTest-only package (such as a data collector) that does nothing under Microsoft.Testing.Platform.</summary>
     VsTestOnlyPackage,
+
+    /// <summary>A package that needs to change gets its version from an MSBuild expression that does not come down to one literal it could edit.</summary>
+    ComputedVersion,
+
+    /// <summary>A planned change edits a version other projects read too (a central PackageVersion, a shared property), so it moves them as well.</summary>
+    SharedVersionChanged,
 }

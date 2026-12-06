@@ -107,6 +107,35 @@ public class PreflightScenarioTests
         await Assert.That(project.PackageChanges.Select(c => c.ToVersion).Distinct()).HasSingleItem();
     }
 
+    // The family stays on one version, so a package already past the tested version sets it instead of being left ahead of the rest.
+    [Test]
+    public async Task PackagesVersionedTogether_MoveToTheFamilysNewestVersion_WhenOneIsAlreadyPastTheTestedOne()
+    {
+        const string newer = "4.9.0";
+        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App, References($"MSTest.TestAdapter:3.11.0,MSTest.TestFramework:{newer}"));
+
+        ProjectPreflight project = Assess(workspace);
+
+        PackageChange change = project.PackageChanges.Single();
+        await Assert.That((change.Package, change.ToVersion)).IsEqualTo(("MSTest.TestAdapter", newer));
+    }
+
+    // MTP's extensions require the platform at their own version, so raising one raises a platform reference that is already on MTP v2 too
+    // (otherwise restore fails with a downgrade).
+    [Test]
+    public async Task PackagesVersionedTogether_RaiseMembersAlreadyOnMtpV2_ThatWouldFallBehind()
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App,
+            References(MSTest + ",Microsoft.Testing.Platform:2.0.0,Microsoft.Testing.Extensions.TrxReport:1.9.0"));
+
+        ProjectPreflight project = Assess(workspace);
+
+        string target = Rules.FindPackage("Microsoft.Testing.Extensions.TrxReport")!.UpgradeTo!.ToNormalizedString();
+        await Assert.That(project.PackageChanges.Select(c => (c.Package, c.ToVersion)))
+            .IsEquivalentTo([("Microsoft.Testing.Extensions.TrxReport", target), ("Microsoft.Testing.Platform", target)]);
+        await Assert.That(project.Diagnostics).IsEmpty();
+    }
+
     // Moving to another variant keeps the test framework (and, from 3.2.0, the version): xUnit v3 stays xUnit v3.
     [Test]
     [Arguments("xunit.v3", "3.2.1", "xunit.v3.mtp-v2", true)]
@@ -199,17 +228,19 @@ public class PreflightScenarioTests
         await Assert.That(project.PackageChanges).IsEmpty();
     }
 
+    // Each NUnit 2 package is reported once, as the framework migration it needs; a missing NUnit 3 adapter is no separate problem.
     [Test]
-    public async Task NUnit2_IsBlocked_NotMigratedToNUnit3()
+    [Arguments("NUnit:2.6.4,NUnitTestAdapter:2.3.0", 2)]
+    [Arguments("NUnit:2.6.4", 1)]
+    public async Task NUnit2_IsBlocked_NotMigratedToNUnit3(string packages, int nunit2Packages)
     {
-        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App, References("NUnit:2.6.4,NUnitTestAdapter:2.3.0"));
+        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App, TestProject + References(packages));
 
         ProjectPreflight project = Assess(workspace);
 
         await Assert.That(project.Readiness).IsEqualTo(MigrationReadiness.Blocked);
         await Assert.That(project.PackageChanges).IsEmpty();
-        await Assert.That(Codes(project)).IsEquivalentTo(
-            [PreflightCode.MissingRunnerPackage, PreflightCode.UnsupportedTestFramework, PreflightCode.UnsupportedTestFramework]);
+        await Assert.That(Codes(project)).IsEquivalentTo(Enumerable.Repeat(PreflightCode.UnsupportedTestFramework, nunit2Packages));
     }
 
     // The adapter belongs to the framework's own family, so a project without one gets it added next to the framework package.
@@ -337,11 +368,9 @@ public class PreflightScenarioTests
     }
 
     [Test]
-    [Arguments("NUnit:2.6.4")]
-    [Arguments("NUnit:4.3.2,NUnit.Console:3.18.3")]
-    public async Task NUnitWhereAddingTheAdapterWouldChangeHowTestsRun_IsBlockedInstead(string packages)
+    public async Task NUnitWhereAddingTheAdapterWouldChangeHowTestsRun_IsBlockedInstead()
     {
-        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App, TestProject + References(packages));
+        using ScenarioWorkspace workspace = new ScenarioWorkspace().WriteProject(App, TestProject + References("NUnit:4.3.2,NUnit.Console:3.18.3"));
 
         ProjectPreflight project = Assess(workspace);
 
@@ -603,6 +632,85 @@ public class PreflightScenarioTests
         await Assert.That(preflight.PackageChanges).IsEmpty();
         PreflightDiagnostic diagnostic = preflight.Diagnostics.Single(d => d.Code == PreflightCode.PackageNotInRepository);
         await Assert.That(diagnostic.Location!.File).IsEqualTo(workspace.PathOf("Directory.Packages.props").Replace('\\', '/'));
+    }
+
+    // A version written as a property is changed where the property is set, so every reference that shares it moves with it.
+    [Test]
+    public async Task VersionFromAProperty_IsEditedWhereThePropertyIsSet()
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Build.props", """
+                <Project>
+                  <PropertyGroup>
+                    <NUnitAdapterVersion>5.2.0</NUnitAdapterVersion>
+                    <AdapterVersion>$(NUnitAdapterVersion)</AdapterVersion>
+                  </PropertyGroup>
+                </Project>
+                """)
+            .WriteProject(App, ScenarioWorkspace.PackageReferences(new PackageRef("NUnit", "4.3.2"), new PackageRef("NUnit3TestAdapter", "$(AdapterVersion)")));
+
+        ProjectPreflight project = Assess(workspace);
+
+        PackageChange change = project.PackageChanges.Single();
+        await Assert.That((change.Package, change.FromVersion)).IsEqualTo(("NUnit3TestAdapter", "5.2.0"));
+        await Assert.That((change.VersionLocation!.File, change.VersionLocation.Line))
+            .IsEqualTo(("Directory.Build.props", workspace.LineOf("Directory.Build.props", "<NUnitAdapterVersion>")));
+    }
+
+    // An expression has no single value to change, and rewriting it with a literal would undo whatever it computes.
+    [Test]
+    public async Task VersionFromAnExpression_IsBlocked_NotRewritten()
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Build.props", """
+                <Project>
+                  <PropertyGroup>
+                    <AdapterMajor>5</AdapterMajor>
+                  </PropertyGroup>
+                </Project>
+                """)
+            .WriteProject(App, ScenarioWorkspace.PackageReferences(new PackageRef("NUnit", "4.3.2"), new PackageRef("NUnit3TestAdapter", "$(AdapterMajor).2.0")));
+
+        ProjectPreflight project = Assess(workspace);
+
+        await Assert.That(project.Readiness).IsEqualTo(MigrationReadiness.Blocked);
+        await Assert.That(project.PackageChanges).IsEmpty();
+        await Assert.That(Codes(project)).Contains(PreflightCode.ComputedVersion);
+    }
+
+    // A central version is read by every project that references the package, so changing it for one changes the others too.
+    [Test]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task ChangingACentralVersionOtherProjectsRead_IsReported_UnlessTheyMakeTheSameChange(bool otherIsTestApplication, bool reported)
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Packages.props", """
+                <Project>
+                  <PropertyGroup>
+                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageVersion Include="NUnit" Version="4.3.2" />
+                    <PackageVersion Include="NUnit3TestAdapter" Version="5.2.0" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .WriteProject(App, ScenarioWorkspace.PackageReferences(new PackageRef("NUnit"), new PackageRef("NUnit3TestAdapter")))
+            .WriteProject("Other/Other.csproj",
+                $"<PropertyGroup><IsTestProject>{otherIsTestApplication.ToString().ToLowerInvariant()}</IsTestProject></PropertyGroup>"
+                + ScenarioWorkspace.PackageReferences(new PackageRef("NUnit"), new PackageRef("NUnit3TestAdapter")))
+            .WriteSlnx("All.slnx", App, "Other/Other.csproj");
+
+        PreflightResult result = CompatibilityPreflight.Assess(workspace.Inventory("All.slnx"));
+
+        PreflightDiagnostic[] shared = [.. result.Diagnostics.Where(d => d.Code == PreflightCode.SharedVersionChanged)];
+        await Assert.That(shared.Length).IsEqualTo(reported ? 1 : 0);
+        if (reported)
+        {
+            await Assert.That(shared[0].Severity).IsEqualTo(BlockerSeverity.Warning);
+            await Assert.That(shared[0].Message).Contains("Other/Other.csproj");
+        }
     }
 
     private static ProjectPreflight Assess(ScenarioWorkspace workspace) => CompatibilityPreflight.Assess(workspace.Inventory(App)).Projects.Single();

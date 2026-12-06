@@ -40,6 +40,12 @@ public sealed record PackageRule(
     /// more specific property); <see langword="null"/> when MSTest.Sdk does not declare it.
     /// </summary>
     public string? MSTestSdkVersionProperty { get; init; }
+
+    /// <summary>
+    /// The packages released together at one version (the MSTest packages, say); <see langword="null"/> when the package is versioned on
+    /// its own. A family that has to move is moved to one version, so its packages do not require each other at versions restore rejects.
+    /// </summary>
+    public string? VersionFamily { get; init; }
 }
 
 /// <summary>A package that only works with VSTest (a data collector) and does nothing under MTP, at any version.</summary>
@@ -137,7 +143,7 @@ public sealed class MigrationRuleSet
         // The framework and analyzers have no MTP dependency but must stay on the adapter's version.
         foreach (string package in new[] { "MSTest", "MSTest.TestAdapter", "MSTest.TestFramework", "MSTest.Analyzers" })
         {
-            yield return Framework(package, TestFramework.MSTest, "4.0.0", "4.0.2", "MSTest 4.0.0 is the first MSTest on MTP v2 (MSTest.TestAdapter 4.0.0 depends on Microsoft.Testing.Platform.MSBuild 2.0.0); the MSTest packages are versioned together.", MsBuildPropertyNames.MSTestVersion);
+            yield return Framework(package, TestFramework.MSTest, "4.0.0", "4.0.2", "MSTest 4.0.0 is the first MSTest on MTP v2 (MSTest.TestAdapter 4.0.0 depends on Microsoft.Testing.Platform.MSBuild 2.0.0); the MSTest packages are versioned together.", MsBuildPropertyNames.MSTestVersion, versionFamily: "MSTest");
         }
 
         // NUnit3TestAdapter 5.x runs on MTP 1 (5.2.0 -> Microsoft.Testing.Platform.MSBuild 1.9.0), 6.0.0 on MTP 2 (2.0.2).
@@ -149,7 +155,7 @@ public sealed class MigrationRuleSet
         // TUnit.Engine 0.71.0 is the first on MTP 2 (0.70.7 -> Microsoft.Testing.Platform 1.9.0). The TUnit packages are versioned together.
         foreach (string package in new[] { "TUnit", "TUnit.Engine", "TUnit.Core", "TUnit.Assertions" })
         {
-            yield return Framework(package, TestFramework.TUnit, "0.71.0", "1.45.0", "TUnit.Engine 0.71.0 is the first TUnit on MTP v2 (0.70.7 depends on Microsoft.Testing.Platform 1.9.0); the TUnit packages are versioned together.");
+            yield return Framework(package, TestFramework.TUnit, "0.71.0", "1.45.0", "TUnit.Engine 0.71.0 is the first TUnit on MTP v2 (0.70.7 depends on Microsoft.Testing.Platform 1.9.0); the TUnit packages are versioned together.", versionFamily: "TUnit");
         }
 
         // The platform and the extensions shipped with it share its version: 1.x is MTP v1, 2.x is MTP v2. MSTest.Sdk defaults each of
@@ -169,7 +175,7 @@ public sealed class MigrationRuleSet
             "Microsoft.Testing.Extensions.VSTestBridge",
         })
         {
-            yield return Extension(package, "2.0.0", "2.5.1", "Versioned with Microsoft.Testing.Platform: 1.x is MTP v1, 2.x is MTP v2.", MsBuildPropertyNames.MicrosoftTestingPlatformVersion);
+            yield return Extension(package, "2.0.0", "2.5.1", "Versioned with Microsoft.Testing.Platform: 1.x is MTP v1, 2.x is MTP v2.", MsBuildPropertyNames.MicrosoftTestingPlatformVersion, versionFamily: "Microsoft.Testing.Platform");
         }
 
         yield return Extension("Microsoft.Testing.Extensions.CodeCoverage", "18.1.0", "18.8.0", "18.1.0 is the first on MTP v2 (it depends on Microsoft.Testing.Platform 2.0.0; 18.0.6 on 1.8.4).", MsBuildPropertyNames.MicrosoftTestingExtensionsCodeCoverageVersion);
@@ -184,9 +190,9 @@ public sealed class MigrationRuleSet
         new("coverlet.msbuild", "Hooks the VSTest target of dotnet test, which the MTP mode of dotnet test does not run. Use coverlet.MTP or Microsoft.Testing.Extensions.CodeCoverage."),
     ];
 
-    private static PackageRule Framework(string package, TestFramework framework, string minimum, string upgradeTo, string evidence, string? sdkVersionProperty = null) =>
-        new(package, PackageRuleKind.Framework, framework, NuGetVersion.Parse(minimum), NuGetVersion.Parse(upgradeTo), evidence) { MSTestSdkVersionProperty = sdkVersionProperty };
+    private static PackageRule Framework(string package, TestFramework framework, string minimum, string upgradeTo, string evidence, string? sdkVersionProperty = null, string? versionFamily = null) =>
+        new(package, PackageRuleKind.Framework, framework, NuGetVersion.Parse(minimum), NuGetVersion.Parse(upgradeTo), evidence) { MSTestSdkVersionProperty = sdkVersionProperty, VersionFamily = versionFamily };
 
-    private static PackageRule Extension(string package, string minimum, string upgradeTo, string evidence, string? sdkVersionProperty = null) =>
-        new(package, PackageRuleKind.Extension, null, NuGetVersion.Parse(minimum), NuGetVersion.Parse(upgradeTo), evidence) { MSTestSdkVersionProperty = sdkVersionProperty };
+    private static PackageRule Extension(string package, string minimum, string upgradeTo, string evidence, string? sdkVersionProperty = null, string? versionFamily = null) =>
+        new(package, PackageRuleKind.Extension, null, NuGetVersion.Parse(minimum), NuGetVersion.Parse(upgradeTo), evidence) { MSTestSdkVersionProperty = sdkVersionProperty, VersionFamily = versionFamily };
 }

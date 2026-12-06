@@ -83,6 +83,9 @@ Every one of these is an error diagnostic with a location and a remediation; non
 - `UnresolvableVersion`: a version only a feed can resolve (floating `4.*`, an exclusive or missing lower bound) or none at all. A bare
   version and an inclusive range resolve to their lower bound, as NuGet does.
 - `PackageNotInRepository`: a package that needs to change is declared by an SDK or package, not a repository file.
+- `ComputedVersion`: a package that needs to change gets its version from an expression (`$(A).$(B)`, or a property set from the environment
+  or the command line). A version written as `$(Name)` is followed to the property element that sets it, and that element is what
+  `VersionLocation` points at.
 - `SdkPackageVersionPinned`: MSTest.Sdk declares a package with the version from one of its properties (`MSTestVersion`, ...) and the
   repository sets that property too low; the remediation points at the property.
 - `UnresolvedProjectState`: any inventory error or warning on a test application (failed evaluation, missing imports, conditions on unset or
@@ -119,5 +122,7 @@ The thresholds come from each package's own `Microsoft.Testing.Platform*` depend
 ## Warnings that do not block
 
 - `VsTestOnlyPackage`: `coverlet.collector` / `coverlet.msbuild`.
+- `SharedVersionChanged`: a planned change edits a version other inventoried projects read too (a central `PackageVersion`, a property in
+  `Directory.Build.props`) and that are not planning the same change, such as a blocked project or a production project; they would change too.
 - `TestRunnerNotSelected` (selection level): test applications are, or will be, on MTP v2, but `global.json` does not select
   `test.runner` = `Microsoft.Testing.Platform`, so `dotnet test` cannot run them. Selecting it is part of the migration (#11).

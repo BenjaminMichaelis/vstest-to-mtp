@@ -55,6 +55,16 @@ internal static class MSTestRules
         MigrationRuleSet rules = project.Rules;
         PackageRule rule = rules.MSTestSdk;
         SdkReferenceState? sdk = project.Project.Sdks.FirstOrDefault(s => string.Equals(s.Name, rule.Package, StringComparison.OrdinalIgnoreCase));
+        if (sdk is { ResolvedVersion: null } && sdk.DeclaredVersion is { } declared && !NuGetVersion.TryParse(declared, out _))
+        {
+            onMtpV2 = false;
+            project.Error(PreflightCode.UnresolvableVersion,
+                $"'{project.Project.Path}' references {sdk.Name} at '{declared}', which is not a specific version, so whether it runs on Microsoft.Testing.Platform v2 cannot be decided.",
+                $"Reference {sdk.Name} at a specific version (Sdk=\"{sdk.Name}/x.y.z\" or global.json msbuild-sdks), then rerun.",
+                sdk.Location);
+            return false;
+        }
+
         if (sdk is null || !NuGetVersion.TryParse(sdk.ResolvedVersion ?? sdk.DeclaredVersion, out NuGetVersion? resolved))
         {
             // Without the reference the version cannot be edited, but MSTest.Sdk itself says which MTP it brings.
@@ -80,6 +90,15 @@ internal static class MSTestRules
         SourceLocation versionLocation = sdk.DeclaredVersion is null && project.Inventory.GlobalJson is { } globalJson
             ? SourceLocation.OfFile(globalJson.Path)
             : sdk.Location;
+        if (!ProjectAssessment.IsUnderRoot(versionLocation))
+        {
+            project.Error(PreflightCode.PackageNotInRepository,
+                $"{sdk.Name} {resolved} in '{project.Project.Path}' runs on Microsoft.Testing.Platform v1 and needs to become {rule.UpgradeTo}, but its version is set in '{versionLocation.File}', which is outside the repository. {rule.Evidence}",
+                $"Raise {sdk.Name} to {rule.UpgradeTo} there yourself, or give the project its own version (Sdk=\"{sdk.Name}/{rule.UpgradeTo}\"), then rerun.",
+                versionLocation);
+            return false;
+        }
+
         project.Plan(new PackageChange(
             PackageChangeKind.SdkUpgrade,
             sdk.Name,
