@@ -244,6 +244,13 @@ internal static class MsBuildHostLauncher
         }
     }
 
+    private const string HostTimeoutVariable = "VSTEST_TO_MTP_HOST_TIMEOUT_SECONDS";
+
+    private static TimeSpan HostTimeout() =>
+        int.TryParse(Environment.GetEnvironmentVariable(HostTimeoutVariable), out int seconds) && seconds > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : TimeSpan.FromMinutes(30);
+
     private static bool IsRuntimeUnavailable(int exitCode) => exitCode is NotStarted or FrameworkMissingWindows or FrameworkMissingUnix;
 
     private static string DotNetHostPath()
@@ -268,6 +275,8 @@ internal static class MsBuildHostLauncher
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            // The host reads its request as UTF-8; without this, Windows would write it in the console's code page.
+            StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = new UTF8Encoding(false),
             StandardErrorEncoding = new UTF8Encoding(false),
         };
@@ -309,7 +318,13 @@ internal static class MsBuildHostLauncher
                     // The host exited before reading its request (hostfxr does when no runtime fits); its exit code says why.
                 }
 
-                process.WaitForExit();
+                TimeSpan timeout = HostTimeout();
+                if (!process.WaitForExit(timeout))
+                {
+                    // A stalled SDK resolver (a dead feed, a credential provider waiting for input) would otherwise hang the CLI forever.
+                    TerminateProcessTree(process);
+                    return (null, ProtocolFailure, $"The MSBuild host did not finish within {timeout.TotalMinutes:0.#} minutes and was stopped. Set {HostTimeoutVariable} to a number of seconds to allow longer.");
+                }
 
                 if (process.ExitCode != 0)
                 {
