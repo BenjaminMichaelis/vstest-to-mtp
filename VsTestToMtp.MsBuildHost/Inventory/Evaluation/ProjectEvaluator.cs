@@ -47,12 +47,22 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
         string displayPath = formatter.Format(projectPath);
         List<InventoryBlocker> blockers = [];
 
-        // Projects are evaluated one at a time (InventoryBuilder holds a lock), so everything the shared logger records from here on
-        // belongs to this project, including imports skipped by a load that then failed.
+        // Projects are evaluated one at a time in this process, so everything the shared logger records from here on belongs to this
+        // project, including imports skipped by a load that then failed.
         int firstSkipped = _logger.Skipped.Count;
         try
         {
             return Evaluate(projectPath, displayPath, blockers, () => _logger.Skipped[firstSkipped..]);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Anything MSBuild throws other than InvalidProjectFileException (an SDK resolver, a malformed item) fails this project
+            // only, instead of the whole host and with it every project of the selection.
+            blockers.Add(InventoryBlocker.Error(BlockerCode.EvaluationFailed,
+                $"MSBuild could not evaluate '{displayPath}': {ex.GetType().Name}: {ex.Message}",
+                "Fix the reported problem, then rerun.",
+                displayPath, formatter.Location(projectPath)));
+            return new EvaluatedProject(Path: displayPath, TargetFrameworks: [], Imports: [], Sdks: [], Blockers: BlockerOrdering.Normalize(blockers));
         }
         finally
         {
@@ -144,7 +154,7 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
         {
             // A versioned Sdk="Name/1.2.3" (for example MSTest.Sdk) is resolved by MSBuild's NuGet SDK resolver, which downloads a missing
             // package into the NuGet global packages folder. A NuGet.config in the repository can put that folder inside the repository,
-            // so InventoryBuilder evaluates inside a NuGetPackagesScope that redirects it. Like Roslyn, slngen and `dotnet new`, we leave
+            // so the host evaluates inside a NuGetPackagesScope that redirects it. Like Roslyn, slngen and `dotnet new`, we leave
             // the resolver on; MSBUILDDISABLENUGETSDKRESOLVER=1 is its only off switch.
             // https://github.com/NuGet/NuGet.Client/blob/b337f5b80d3363a61f773f2e1c3757526a474610/src/NuGet.Core/Microsoft.Build.NuGetSdkResolver/NuGetSdkResolver.cs#L56-L60
             return Project.FromFile(projectPath, new ProjectOptions
@@ -218,7 +228,8 @@ internal sealed class ProjectEvaluator(PathFormatter formatter, IReadOnlySet<str
             TargetFramework: targetFramework,
             Properties: properties,
             Packages: packages,
-            ProjectReferences: CaptureProjectReferences(project, resolver));
+            ProjectReferences: CaptureProjectReferences(project, resolver),
+            CentralPackageVersions: versions.CentralTestPackageVersions());
     }
 
     private List<ProjectReferenceState> CaptureProjectReferences(Project project, ProvenanceResolver resolver)

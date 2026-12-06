@@ -162,5 +162,8 @@ internal static class TestProjectClassifier
             Evidence: evidence,
             Properties: framework.Properties,
             Packages: framework.Packages,
-            ProjectReferences: framework.ProjectReferences);
+            ProjectReferences: framework.ProjectReferences)
+        {
+            CentralPackageVersions = framework.CentralPackageVersions,
+        };
 }

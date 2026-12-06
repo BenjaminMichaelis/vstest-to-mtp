@@ -16,29 +16,21 @@ internal readonly record struct FrameworkVerdict(bool IsOnMtpV2, bool SdkUpgrade
 /// target frameworks, extensions, entry point), and the context the framework rules (<see cref="MSTestRules"/>, <see cref="NUnitRules"/>,
 /// <see cref="XUnitV3Rules"/>, <see cref="TUnitRules"/>) work with. Findings go to <see cref="Error"/> and <see cref="Plan"/>.
 /// </summary>
-internal sealed class ProjectAssessment
+internal sealed class ProjectAssessment(ProjectInventory project, InventoryResult inventory, MigrationRuleSet rules)
 {
     private readonly List<PreflightDiagnostic> _diagnostics = [];
     private readonly List<PackageChange> _changes = [];
 
-    public ProjectAssessment(ProjectInventory project, InventoryResult inventory, MigrationRuleSet rules)
-    {
-        Project = project;
-        Inventory = inventory;
-        Rules = rules;
-        Packages = [.. project.TargetFrameworks
-            .SelectMany(tf => tf.Packages)
-            .DistinctBy(p => (p.Name.ToUpperInvariant(), p.Version, p.Definition.Location))];
-    }
+    public ProjectInventory Project { get; } = project;
 
-    public ProjectInventory Project { get; }
+    public InventoryResult Inventory { get; } = inventory;
 
-    public InventoryResult Inventory { get; }
-
-    public MigrationRuleSet Rules { get; }
+    public MigrationRuleSet Rules { get; } = rules;
 
     /// <summary>The project's package references across its target frameworks, once each.</summary>
-    public IReadOnlyList<PackageReferenceState> Packages { get; }
+    public IReadOnlyList<PackageReferenceState> Packages { get; } = [.. project.TargetFrameworks
+        .SelectMany(tf => tf.Packages)
+        .DistinctBy(p => (p.Name.ToUpperInvariant(), p.Version, p.Definition.Location))];
 
     public SourceLocation ProjectLocation => SourceLocation.OfFile(Project.Path);
 
@@ -156,7 +148,7 @@ internal sealed class ProjectAssessment
         {
             // MSTest.Sdk declares the package with a version from one of its properties. When the repository sets that property, the
             // property is what has to change; otherwise an SDK upgrade brings the package along.
-            if (rule.MSTestSdkVersionProperty is { } name && Property(name) is { Definition.IsRepositoryFile: true } pinned)
+            if (rule.MSTestSdkVersionProperty is { } name && Property(name) is { Definition: { } at } pinned && IsEditable(at))
             {
                 Error(PreflightCode.SdkPackageVersionPinned,
                     $"{package.Name} {package.Version} in '{Project.Path}' is declared by MSTest.Sdk with the version from {name}, which the repository sets to '{pinned.Value}' at {pinned.Definition!.Location}; it must be at least {rule.MinimumVersion} to run on Microsoft.Testing.Platform v2. {rule.Evidence}",
@@ -179,12 +171,12 @@ internal sealed class ProjectAssessment
     /// <summary>Plans a change of <paramref name="package"/>, or explains why it cannot be edited.</summary>
     public void Plan(PackageReferenceState package, PackageChangeKind kind, string toPackage, NuGetVersion toVersion, string reason)
     {
-        if (!package.Definition.IsRepositoryFile || package.VersionDefinition is { IsRepositoryFile: false })
+        if (!IsEditable(package.Definition) || package.VersionDefinition is { } versionAt && !IsEditable(versionAt))
         {
-            Provenance declared = package.Definition.IsRepositoryFile ? package.VersionDefinition! : package.Definition;
+            Provenance declared = IsEditable(package.Definition) ? package.VersionDefinition! : package.Definition;
             Error(PreflightCode.PackageNotInRepository,
-                $"{package.Name} {package.Version} in '{Project.Path}' needs to become {toPackage} {toVersion}, but it is declared in '{declared.Location.File}', which belongs to an SDK or package, not the repository. {reason}",
-                package.Definition.IsRepositoryFile
+                $"{package.Name} {package.Version} in '{Project.Path}' needs to become {toPackage} {toVersion}, but it is declared in '{declared.Location.File}', which is not part of the repository (it belongs to an SDK or package, or is outside the repository root). {reason}",
+                IsEditable(package.Definition)
                     ? $"Declare the version of {package.Name} in the repository (a PackageVersion or Version), or upgrade whatever provides it, then rerun."
                     : $"Upgrade the SDK or package that adds {package.Name}, or reference {package.Name} with a version in the repository, then rerun.",
                 declared.Location);
@@ -204,8 +196,10 @@ internal sealed class ProjectAssessment
 
     /// <summary>
     /// Plans adding <paramref name="package"/>, a package of the framework's own family the project lacks, next to the framework package
-    /// <paramref name="sibling"/> (and under Central Package Management, with a <c>PackageVersion</c> beside the project's other central versions). Returns false,
-    /// planning nothing, when there is nowhere in the repository to put it: the sibling is not declared in the project file itself, or central versions are used but none is in a repository file.
+    /// <paramref name="sibling"/>. Under Central Package Management it also needs a <c>PackageVersion</c>: the one the repository already
+    /// declares for it (kept when it runs on MTP v2, else raised), or a new one beside the project's other central versions. Returns false,
+    /// planning nothing, when that cannot be done in the repository: the sibling is not declared in the project file itself, no central
+    /// version is in a repository file, or the existing one cannot be resolved offline or is too old and not in a repository file.
     /// </summary>
     public bool PlanAddition(string package, PackageReferenceState sibling, NuGetVersion version, string reason)
     {
@@ -217,12 +211,34 @@ internal sealed class ProjectAssessment
         // Under Central Package Management a PackageReference may not carry a Version (NU1008), so the new reference needs a PackageVersion
         // in the file that holds the project's central versions: the sibling's if it has one there, else any other package's.
         SourceLocation? versionLocation = null;
-        if (AnyTrue(MsBuildPropertyNames.ManagePackageVersionsCentrally))
+        string? fromVersion = null;
+        if (Project.TargetFrameworks.SelectMany(tf => tf.CentralPackageVersions)
+            .FirstOrDefault(v => string.Equals(v.Name, package, StringComparison.OrdinalIgnoreCase)) is { } existing)
+        {
+            // A second PackageVersion for the same package is NU1506, so the one already declared is reused.
+            if (!PackageVersions.TryResolveMinimum(existing.Version, out NuGetVersion? existingVersion))
+            {
+                return false;
+            }
+
+            if (existingVersion >= Rules.FindPackage(package)!.MinimumVersion)
+            {
+                version = existingVersion;
+            }
+            else if (!IsEditable(existing.Definition))
+            {
+                return false;
+            }
+
+            fromVersion = existing.Version;
+            versionLocation = existing.Definition.Location;
+        }
+        else if (AnyTrue(MsBuildPropertyNames.ManagePackageVersionsCentrally))
         {
             Provenance? central = Packages.Prepend(sibling)
                 .Where(p => p.VersionSource == PackageVersionSource.Central)
                 .Select(p => p.VersionDefinition)
-                .FirstOrDefault(d => d is { IsRepositoryFile: true });
+                .FirstOrDefault(IsEditable);
             if (central is null)
             {
                 return false;
@@ -234,7 +250,7 @@ internal sealed class ProjectAssessment
         _changes.Add(new PackageChange(
             PackageChangeKind.Add,
             package,
-            FromVersion: null,
+            fromVersion,
             package,
             version.ToNormalizedString(),
             reason,
@@ -242,6 +258,12 @@ internal sealed class ProjectAssessment
             versionLocation));
         return true;
     }
+
+    // Only files under the inventory root are edited. A Directory.*.props above it (shared with other repositories) or an MSBuild
+    // user-extension file still shapes the evaluation, but it is not the repository's to change. The inventory writes such paths
+    // as absolute paths, and paths under the root as relative ones.
+    private static bool IsEditable(Provenance? declaration) =>
+        declaration is { IsRepositoryFile: true } && !Path.IsPathRooted(declaration.Location.File);
 
     /// <summary>Adds a change the framework rules worked out themselves (an SDK reference rather than a package reference).</summary>
     public void Plan(PackageChange change) => _changes.Add(change);

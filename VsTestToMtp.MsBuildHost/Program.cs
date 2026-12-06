@@ -32,11 +32,8 @@ if (!OperatingSystem.IsWindows())
     responseOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 }
 
-using (FileStream output = new(args[0], responseOptions))
-{
-    JsonSerializer.Serialize(output, response, InventoryJsonContext.Default.HostResponse);
-}
-
+using FileStream output = new(args[0], responseOptions);
+JsonSerializer.Serialize(output, response, InventoryJsonContext.Default.HostResponse);
 return 0;
 
 /// <summary>
@@ -50,9 +47,8 @@ internal static class InventoryHost
     {
         PathFormatter formatter = new(request.RootPath);
 
-        if (MsBuildEnvironment.TryRegister(request.SelectionDirectory) is { } blocker)
-        {
-            return new HostResponse(
+        return MsBuildEnvironment.TryRegister(request.SelectionDirectory) is { } blocker
+            ? new HostResponse(
                 [blocker],
                 [
                     .. request.ProjectPaths.Select(p => new ProjectInventory(
@@ -66,10 +62,8 @@ internal static class InventoryHost
                         Imports: [],
                         Sdks: [],
                         Blockers: [blocker])),
-                ]);
-        }
-
-        return new HostResponse([], EvaluateRegistered(request, formatter));
+                ])
+            : new HostResponse([], EvaluateRegistered(request, formatter));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

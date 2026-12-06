@@ -128,6 +128,16 @@ internal sealed class PackageVersionResolver
         return ResolvedVersion.None;
     }
 
+    /// <summary>The unambiguous central versions of known test packages, ordered by name.</summary>
+    public List<CentralPackageVersion> CentralTestPackageVersions() =>
+        [.. _central.Values
+            .Where(item => TestPackageCatalog.TryGet(item.EvaluatedInclude, out _) && item.GetMetadataValue("Version").Length > 0)
+            .Select(item => new CentralPackageVersion(
+                item.EvaluatedInclude,
+                item.GetMetadataValue("Version"),
+                MetadataProvenance(item, "Version", _resolver.Provenance(item.Xml))))
+            .OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase)];
+
     private void Add(InventoryBlocker blocker) => _blockers.Add(blocker);
 
     /// <summary>

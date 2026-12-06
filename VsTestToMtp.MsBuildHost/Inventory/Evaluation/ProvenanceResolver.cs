@@ -30,7 +30,9 @@ internal sealed class ProvenanceResolver
         string? dotnetRoot = project.GetPropertyValue("NetCoreRoot") is { Length: > 0 } netCoreRoot ? netCoreRoot
             : toolsPath.Length == 0 ? null
             : Path.GetDirectoryName(Path.GetDirectoryName(toolsPath));
-        string nugetRoot = project.GetPropertyValue("RestorePackagesPath") is { Length: > 0 } restorePackagesPath ? restorePackagesPath
+        // NuGet resolves a relative RestorePackagesPath against the project directory, not the process's current directory.
+        string nugetRoot = project.GetPropertyValue("RestorePackagesPath") is { Length: > 0 } restorePackagesPath
+            ? Path.Combine(project.DirectoryPath, restorePackagesPath)
             : Environment.GetEnvironmentVariable("NUGET_PACKAGES") is { Length: > 0 } nugetPackages ? nugetPackages
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
         IEnumerable<string?> sdkPackages = project.Imports

@@ -5,4 +5,5 @@ internal sealed record EvaluatedTargetFramework(
     string TargetFramework,
     IReadOnlyList<PropertyState> Properties,
     IReadOnlyList<PackageReferenceState> Packages,
-    IReadOnlyList<ProjectReferenceState> ProjectReferences);
+    IReadOnlyList<ProjectReferenceState> ProjectReferences,
+    IReadOnlyList<CentralPackageVersion> CentralPackageVersions);

@@ -195,12 +195,9 @@ internal static class MsBuildHostLauncher
             }
         }
 
-        if (allowPreReleaseOverRelease && newestRelease is not null && newestPreRelease is not null)
-        {
-            return newestPreRelease > newestRelease ? newestPreRelease : newestRelease;
-        }
-
-        return newestRelease ?? newestPreRelease;
+        return allowPreReleaseOverRelease && newestRelease is not null && newestPreRelease is not null
+            ? (newestPreRelease > newestRelease ? newestPreRelease : newestRelease)
+            : newestRelease ?? newestPreRelease;
     }
 
     // Written next to the bundled host when the package is built (the runtime pack version the self-contained publish used).
@@ -332,7 +329,14 @@ internal static class MsBuildHostLauncher
             }
             finally
             {
-                File.Delete(responseFile);
+                // Best effort: a scanner briefly holding the file must not turn a successful run into a crash.
+                try
+                {
+                    File.Delete(responseFile);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
             }
         }
     }

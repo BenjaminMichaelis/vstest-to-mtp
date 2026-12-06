@@ -17,13 +17,17 @@ public static class CompatibilityPreflight
     public static PreflightResult Assess(InventoryResult inventory)
     {
         MigrationRuleSet rules = MigrationRuleSet.Current;
+        // Blockers on no inventoried project (the selection itself, or a project it lists that could not be found) are judged here; a
+        // warning stays a warning, so an unreadable directory elsewhere in the repository does not stop the migration.
+        HashSet<string> inventoried = [.. inventory.Projects.Select(p => p.Path)];
         List<PreflightDiagnostic> selection = [];
-        foreach (InventoryBlocker blocker in inventory.Blockers.Where(b => b.Project is null && b.Severity != BlockerSeverity.Info))
+        foreach (InventoryBlocker blocker in inventory.Blockers.Where(b => b.Severity != BlockerSeverity.Info
+            && (b.Project is null || !inventoried.Contains(b.Project))))
         {
-            selection.Add(PreflightDiagnostic.Error(PreflightCode.UnresolvedSelection,
-                $"The selection could not be inventoried completely ({blocker.Code}): {blocker.Message}",
-                blocker.Remediation,
-                location: blocker.Location));
+            string message = $"The selection could not be inventoried completely ({blocker.Code}): {blocker.Message}";
+            selection.Add(blocker.Severity == BlockerSeverity.Error
+                ? PreflightDiagnostic.Error(PreflightCode.UnresolvedSelection, message, blocker.Remediation, location: blocker.Location)
+                : PreflightDiagnostic.Warning(PreflightCode.UnresolvedSelection, message, blocker.Remediation, location: blocker.Location));
         }
 
         List<(ProjectInventory Inventory, ProjectPreflight Preflight)> projects =
@@ -53,7 +57,8 @@ public static class CompatibilityPreflight
             .Order(StringComparer.Ordinal)];
         foreach (string version in versions)
         {
-            if (!NuGetVersion.TryParse(version, out NuGetVersion? sdk) || sdk < rules.MinimumSdkVersion)
+            // A pre-release of the minimum SDK band (10.0.100-rc.2...) already has the MTP mode, so only the release part is compared.
+            if (!NuGetVersion.TryParse(version, out NuGetVersion? sdk) || new NuGetVersion(sdk.Version) < rules.MinimumSdkVersion)
             {
                 diagnostics.Add(PreflightDiagnostic.Error(PreflightCode.UnsupportedSdk,
                     $"The selection is evaluated with .NET SDK {version}, but Microsoft.Testing.Platform v2 needs the MTP mode of `dotnet test`, which the .NET SDK {rules.MinimumSdkVersion} and later provide.",

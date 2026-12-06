@@ -65,7 +65,9 @@ A project that has a framework package but not the adapter that runs it on MTP (
 without `MSTest.TestAdapter`) gets a `PackageChangeKind.Add` change: the adapter is part of the framework's own family, so adding it is no
 framework migration. The adapter is added at the tested version (for MSTest, at the framework's version when that already runs on MTP v2),
 `Reference` is the framework package's reference to insert next to, and `VersionLocation` is `Directory.Packages.props` under Central Package
-Management (a `PackageVersion` is needed too) or null when the version is written on the new reference. It stays an error when adding would
+Management (a `PackageVersion` is needed too) or null when the version is written on the new reference. When the repository already declares
+a central `PackageVersion` for the adapter, that one is reused (a second one is NU1506): `FromVersion` is its version and `VersionLocation`
+its line, and it is kept if it already runs on MTP v2 or raised otherwise. It stays an error when adding would
 change how the tests run (another NUnit runner, `NUnit.Console`, is referenced), when it would be a framework migration (NUnit 2), or when the
 framework package is not declared in the project file itself.
 

@@ -251,6 +251,37 @@ public class PreflightScenarioTests
         await Assert.That(change.VersionLocation).IsEqualTo(SourceLocation.OfFile("Directory.Packages.props"));
     }
 
+    // A shared Directory.Packages.props often declares the adapter already; a second PackageVersion would be NU1506, so the existing one
+    // is reused: kept when it runs on MTP v2, raised otherwise.
+    [Test]
+    [Arguments("5.0.0", false)]
+    [Arguments("6.0.0", true)]
+    public async Task UnderCentralPackageManagement_AnAddedAdapterReusesItsExistingCentralVersion(string declared, bool keeps)
+    {
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Packages.props", $$"""
+                <Project>
+                  <PropertyGroup>
+                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageVersion Include="NUnit" Version="4.3.2" />
+                    <PackageVersion Include="NUnit3TestAdapter" Version="{{declared}}" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .WriteProject(App, TestProject + ScenarioWorkspace.PackageReferences(new PackageRef("NUnit")));
+
+        ProjectPreflight project = Assess(workspace);
+
+        await Assert.That(project.Readiness).IsEqualTo(MigrationReadiness.Eligible);
+        PackageChange change = project.PackageChanges.Single();
+        await Assert.That((change.Kind, change.Package, change.FromVersion)).IsEqualTo((PackageChangeKind.Add, "NUnit3TestAdapter", (string?)declared));
+        await Assert.That(change.ToVersion).IsEqualTo(keeps ? declared : Rules.FindPackage("NUnit3TestAdapter")!.UpgradeTo!.ToNormalizedString());
+        await Assert.That((change.VersionLocation!.File, change.VersionLocation.Line))
+            .IsEqualTo(("Directory.Packages.props", workspace.LineOf("Directory.Packages.props", "Include=\"NUnit3TestAdapter\"")));
+    }
+
     // Under Central Package Management a PackageReference may not carry a Version (NU1008), whatever the sibling's own version source is:
     // the added adapter needs a PackageVersion in the file that holds the project's other central versions.
     [Test]
@@ -545,6 +576,34 @@ public class PreflightScenarioTests
 
     private static string VersionIn(string packages, string package) =>
         packages.Split(',').Select(p => p.Split(':')).Single(p => p[0] == package)[1];
+
+    // A Directory.Packages.props above the repository root is shared with whatever else lives there, so it is never edited.
+    [Test]
+    public async Task VersionDeclaredAboveTheRepositoryRoot_IsNotEdited()
+    {
+        const string project = "repo/" + App;
+        using ScenarioWorkspace workspace = new ScenarioWorkspace()
+            .Write("Directory.Packages.props", """
+                <Project>
+                  <PropertyGroup>
+                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageVersion Include="NUnit" Version="4.3.2" />
+                    <PackageVersion Include="NUnit3TestAdapter" Version="5.0.0" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .WriteProject(project, TestProject + ScenarioWorkspace.PackageReferences(new PackageRef("NUnit"), new PackageRef("NUnit3TestAdapter")));
+
+        InventoryResult inventory = InventoryBuilder.Build(workspace.PathOf(project), new InventoryOptions(workspace.PathOf("repo")));
+        ProjectPreflight preflight = CompatibilityPreflight.Assess(inventory).Projects.Single();
+
+        await Assert.That(preflight.Readiness).IsEqualTo(MigrationReadiness.Blocked);
+        await Assert.That(preflight.PackageChanges).IsEmpty();
+        PreflightDiagnostic diagnostic = preflight.Diagnostics.Single(d => d.Code == PreflightCode.PackageNotInRepository);
+        await Assert.That(diagnostic.Location!.File).IsEqualTo(workspace.PathOf("Directory.Packages.props").Replace('\\', '/'));
+    }
 
     private static ProjectPreflight Assess(ScenarioWorkspace workspace) => CompatibilityPreflight.Assess(workspace.Inventory(App)).Projects.Single();
 

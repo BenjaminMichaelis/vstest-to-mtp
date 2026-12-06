@@ -16,6 +16,7 @@ public class PreflightRunConfigurationTests
     [Arguments("8.0.100", true)]
     [Arguments("10.0.100", false)]
     [Arguments("10.0.401", false)]
+    [Arguments("10.0.100-rc.2.25502.107", false)]
     [Arguments("11.0.100-preview.6.26357.103", false)]
     public async Task SdkBefore10_BlocksTheSelection(string sdkVersion, bool blocked)
     {
@@ -70,7 +71,30 @@ public class PreflightRunConfigurationTests
         await Assert.That(result.CanMigrate).IsTrue();
     }
 
-    private static InventoryResult Inventory(string? sdkVersion, bool hasGlobalJson = true, string? testRunner = null, bool enableMSTestRunner = false)
+    // What the inventory reports about the selection as a whole decides the selection: its errors block and its warnings do not. A
+    // project the selection lists but that could not be inventoried (so has no verdict of its own) is part of the selection.
+    [Test]
+    [Arguments(BlockerCode.UnreadableDirectory, BlockerSeverity.Warning, null, true)]
+    [Arguments(BlockerCode.MalformedSolution, BlockerSeverity.Error, null, false)]
+    [Arguments(BlockerCode.MissingProject, BlockerSeverity.Error, "Old/Old.csproj", false)]
+    public async Task SelectionBlockers_DecideTheSelection_BySeverity(BlockerCode code, BlockerSeverity severity, string? project, bool canMigrate)
+    {
+        InventoryBlocker blocker = new(code, severity, "message", "remediation", project, SourceLocation.OfFile("Fixture.slnx"));
+
+        PreflightResult result = CompatibilityPreflight.Assess(Inventory("10.0.401", testRunner: "Microsoft.Testing.Platform", blockers: [blocker]));
+
+        PreflightDiagnostic diagnostic = result.Diagnostics.Single(d => d.Code == PreflightCode.UnresolvedSelection);
+        await Assert.That((diagnostic.Severity, diagnostic.Location)).IsEqualTo((severity, (SourceLocation?)SourceLocation.OfFile("Fixture.slnx")));
+        await Assert.That(result.CanMigrate).IsEqualTo(canMigrate);
+        await Assert.That(result.Projects.Single().Readiness).IsEqualTo(MigrationReadiness.Eligible);
+    }
+
+    private static InventoryResult Inventory(
+        string? sdkVersion,
+        bool hasGlobalJson = true,
+        string? testRunner = null,
+        bool enableMSTestRunner = false,
+        IReadOnlyList<InventoryBlocker>? blockers = null)
     {
         static Provenance InProject(int line) => new(new SourceLocation(Project, line, 5), [], [], IsFromProjectFile: true, IsRepositoryFile: true);
         static PropertyState Property(string name, string value, int line) => new(name, value, PropertySource.File, InProject(line), []);
@@ -107,6 +131,6 @@ public class PreflightRunConfigurationTests
             [new ProjectInventory(Project, "Tests", ProjectClassification.TestApplication, true, [TestFramework.MSTest], [TestRunnerKind.VSTest], [framework], [], [], [])],
             hasGlobalJson ? new GlobalJsonInfo("global.json", sdkVersion, "latestFeature", testRunner, []) : null,
             [],
-            []);
+            blockers ?? []);
     }
 }
