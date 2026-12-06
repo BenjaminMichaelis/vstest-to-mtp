@@ -2,8 +2,12 @@ name: Deploy
 
 on:
   release:
-    types: [created]
+    # published, not created: a draft release is created too, and must not ship.
+    types: [published]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -16,8 +20,6 @@ jobs:
   pack:
     name: pack (${{ matrix.rid }})
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
     strategy:
       fail-fast: true
       matrix:
@@ -45,39 +47,24 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore
 
-      - name: Set Version
-        run: |
-          echo "${{ github.ref }}"
-          $tagVersion = "${{ github.ref }}".substring(11)
-          echo "buildVersion=$tagVersion.${{ github.run_number }}" >> $env:GITHUB_ENV
-          echo "nugetVersion=$tagVersion" >> $env:GITHUB_ENV
-          echo "preRelease=false" >> $env:GITHUB_ENV
-
+      # The tag (v1.2.3) and the RID reach the script through env, never interpolated into it: a tag name may contain $, ( or ".
       - name: Pack
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RID: ${{ matrix.rid }}
         run: |
-          $rid = '${{ matrix.rid }}'
-          $ridArgs = if ($rid -eq 'pointer') { @() } else { @('-r', $rid) }
-          $packOutput = & dotnet pack @ridArgs -p:PackageVersion=${{ env.nugetVersion }} --configuration Release -o ${{ github.workspace }}/PackedNuget 2>&1
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $out = Join-Path $env:GITHUB_WORKSPACE 'PackedNuget'
+          $ridArgs = if ($env:RID -eq 'pointer') { @() } else { @('-r', $env:RID) }
+          $packOutput = & dotnet pack @ridArgs "-p:PackageVersion=$version" -p:ContinuousIntegrationBuild=true --configuration Release -o $out 2>&1
           $exitCode = $LASTEXITCODE
-          $unexpectedErrors = $packOutput | Where-Object {
-            $_ -match 'error' -and
-            $_ -notmatch 'NU5017' -and
-            $_ -notmatch '^Build failed with \d+ error\(s\)'
-          }
-          if ($exitCode -ne 0 -and $unexpectedErrors) {
-            $unexpectedErrors | ForEach-Object { Write-Error $_ }
-            throw "dotnet pack failed"
-          }
-          # NU5017 is a known false positive for RID-specific tool pointer packages (SDK 10 bug):
-          # NuGet validation does not yet recognise DotnetToolSettings.xml as package content.
-          # The package is created correctly. Verify it exists before proceeding.
-          $pkgs = Get-ChildItem "${{ github.workspace }}/PackedNuget" -Filter "*.nupkg"
-          if ($pkgs.Count -lt 1) { throw "Expected a .nupkg file but found none" }
-          if ($exitCode -ne 0) {
-            Write-Warning "dotnet pack returned exit code $exitCode, but only the known NU5017 false positive was detected."
-          }
-          exit 0
+          $packOutput | ForEach-Object { Write-Host $_ }
+          # NU5017 is a known false positive for RID-specific tool pointer packages (SDK 10 bug): NuGet validation does not yet
+          # recognise DotnetToolSettings.xml as package content, and the package is still created. Any other failure fails the job.
+          $unexpected = $packOutput | Where-Object { $_ -match 'error' -and $_ -notmatch 'NU5017' -and $_ -notmatch '^Build failed with \d+ error\(s\)' }
+          if ($exitCode -ne 0 -and ($unexpected -or -not ($packOutput -match 'NU5017'))) { throw "dotnet pack failed with exit code $exitCode." }
+          $expected = if ($env:RID -eq 'pointer') { "vstest-to-mtp.$version.nupkg" } else { "vstest-to-mtp.$env:RID.$version.nupkg" }
+          if (-not (Test-Path (Join-Path $out $expected))) { throw "Expected $expected in $out." }
 
       - name: Upload Artifacts
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,6 +81,7 @@ jobs:
       name: "Production"
       url: "https://www.nuget.org/packages/vstest-to-mtp"
     name: Push NuGets
+    permissions: {}
 
     steps:
       - name: Download artifact from build job
@@ -111,7 +99,7 @@ jobs:
         env:
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
-          $version = "${{ github.ref }}".substring(11)
+          $version = $env:GITHUB_REF_NAME.Substring(1)
           $packages = @("win-x64", "win-arm64", "linux-x64", "linux-arm64", "osx-arm64", "any" | ForEach-Object { "vstest-to-mtp.$_.$version.nupkg" }) + "vstest-to-mtp.$version.nupkg"
           $missing = @($packages | Where-Object { -not (Test-Path $_) })
           if ($missing) { throw "Missing packages: $($missing -join ', ')" }

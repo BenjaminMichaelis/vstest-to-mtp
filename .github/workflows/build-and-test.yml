@@ -157,10 +157,11 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'packages'
           foreach ($rid in @($null, '${{ matrix.rid }}', 'any')) {
             $ridArgs = if ($rid) { @('-r', $rid) } else { @() }
-            $output = & dotnet pack VsTestToMtp/VsTestToMtp.csproj @ridArgs --configuration Release -o $out 2>&1
+            $output = & dotnet pack VsTestToMtp/VsTestToMtp.csproj @ridArgs -p:ContinuousIntegrationBuild=true --configuration Release -o $out 2>&1
+            $exitCode = $LASTEXITCODE
             $output | ForEach-Object { Write-Host $_ }
             $unexpected = $output | Where-Object { $_ -match 'error' -and $_ -notmatch 'NU5017' -and $_ -notmatch '^Build failed with \d+ error\(s\)' }
-            if ($LASTEXITCODE -ne 0 -and $unexpected) { throw "dotnet pack $ridArgs failed" }
+            if ($exitCode -ne 0 -and ($unexpected -or -not ($output -match 'NU5017'))) { throw "dotnet pack $ridArgs failed with exit code $exitCode." }
           }
           Get-ChildItem $out -Filter '*.nupkg' | ForEach-Object { Write-Host $_.Name }
           "PACKAGE_DIR=$out" >> $env:GITHUB_ENV

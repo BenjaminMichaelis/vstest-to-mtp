@@ -7,11 +7,15 @@ version: 2
 updates:
   - package-ecosystem: "nuget" # See documentation for possible values
     directory: "/" # Location of package manifests
+    # The fixtures pin old test packages on purpose: they are what the migration is tested against.
+    exclude-paths:
+      - "fixtures/**"
     schedule:
       interval: "weekly"
     ignore:
-      - dependency-name: "Microsoft.CodeAnalysis.Common"
-      - dependency-name: "Microsoft.CodeAnalysis.CSharp"
+      # The MSBuild host compiles against the oldest MSBuild the supported SDKs ship (17.8, see MsBuildEnvironment); the SDK's own
+      # MSBuild is loaded at run time.
+      - dependency-name: "Microsoft.Build"
 
   - package-ecosystem: "github-actions" # See documentation for possible values
     directory: "/" # Location of package manifests
